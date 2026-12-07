@@ -81,41 +81,104 @@ def run_sweep(
     seed: int = 0,
     n_trajectories_kept: int = 8,
     trajectory_stride: int = 5,
+    x0: Optional[np.ndarray] = None,
+    freeze_on_converge: bool = True,
 ) -> SweepResult:
+    """Run one optimizer from ``n_inits`` starting points.
+
+    ``x0`` overrides the random sampler so that several optimizers can be
+    run from *identical* initializations (needed for paired comparisons).
+
+    ``freeze_on_converge``: once a row's gradient norm drops below
+    ``grad_tol`` the row is frozen at the iterate where that was measured
+    (``x_conv``). The legacy behaviour (False) keeps updating converged
+    rows, so ``x_final`` drifts away from the point that satisfied the
+    convergence test (momentum/Adam can even leave the basin), and the
+    stationary-point classification described a different point than the
+    convergence event. In both modes ``x_conv`` / ``grad_norm_conv`` are
+    the iterate at the first-order event and the gradient norm *evaluated
+    at that iterate*; ``grad_norm_final`` is, as before, the gradient at
+    the last evaluated iterate (one update behind ``x_final``).
+    """
     if lr is None:
         lr = DEFAULT_LR[surface_key][optimizer_name]
 
-    x0 = surface.sample_inits(n_inits, seed=seed)
+    if x0 is None:
+        x0 = surface.sample_inits(n_inits, seed=seed)
+    else:
+        x0 = np.asarray(x0, dtype=np.float64)
+        n_inits = len(x0)
     x = tf.Variable(x0, dtype=tf.float64)
     optimizer = make_optimizer(optimizer_name, lr, max_steps)
-
-    steps_to_converge = np.full(n_inits, -1, dtype=np.int64)
-    converged_mask = np.zeros(n_inits, dtype=bool)
 
     n_keep = min(n_trajectories_kept, n_inits)
     traj_logs = {i: [x0[i].copy()] for i in range(n_keep)}
 
-    for step in range(1, max_steps + 1):
+    # The whole update -- gradient, per-row clipping, optimizer step,
+    # convergence bookkeeping, freezing and divergence handling -- is ONE
+    # compiled tf.function, so the Python loop only issues a call (and reads
+    # a single "all rows done" scalar every ``check_every`` steps). The
+    # previous eager loop did ~6 tensor->NumPy copies per step and ran
+    # diverged rows to the full budget; per-step semantics are unchanged.
+    optimizer.build([x])
+    step_i = tf.Variable(0, dtype=tf.int64)
+    conv = tf.Variable(np.zeros(n_inits, dtype=bool))
+    dead = tf.Variable(np.zeros(n_inits, dtype=bool))      # diverged (non-finite) rows
+    steps_v = tf.Variable(np.full(n_inits, -1, dtype=np.int64))
+    dead_step_v = tf.Variable(np.full(n_inits, -1, dtype=np.int64))
+    xc_v = tf.Variable(x0.copy())
+    gnc_v = tf.Variable(np.full(n_inits, np.nan))
+    gn_last = tf.Variable(np.full(n_inits, np.nan))
+
+    @tf.function
+    def train_step():
+        step_i.assign_add(1)
         with tf.GradientTape() as tape:
-            per_row_loss = surface.loss_fn(x)
-            total = tf.reduce_sum(per_row_loss)
+            total = tf.reduce_sum(surface.loss_fn(x))
         grad = tape.gradient(total, x)
+        x_prev = tf.identity(x)  # the point at which `grad` was evaluated
         optimizer.apply_gradients([(tf.clip_by_norm(grad, CLIP_NORM, axes=[-1]), x)])
+        gn = tf.norm(grad, axis=-1)
+        done_before = conv | dead
+        new_conv = tf.logical_not(done_before) & (gn < grad_tol)
+        finite = tf.reduce_all(tf.math.is_finite(x), axis=-1)
+        new_dead = tf.logical_not(done_before) & tf.logical_not(new_conv) & tf.logical_not(finite)
+        dead_step_v.assign(tf.where(new_dead, step_i, dead_step_v))
+        steps_v.assign(tf.where(new_conv, step_i, steps_v))
+        xc_v.assign(tf.where(new_conv[:, None], x_prev, xc_v))
+        gnc_v.assign(tf.where(new_conv, gn, gnc_v))
+        conv.assign(conv | new_conv)
+        dead.assign(dead | new_dead)
+        gn_last.assign(gn)
+        # frozen rows sit exactly at the iterate that met the test; diverged
+        # rows are parked at their last finite iterate
+        freeze_mask = (conv if freeze_on_converge else tf.zeros_like(conv)) | dead
+        target = tf.where(conv[:, None], xc_v, x_prev) if freeze_on_converge else x_prev
+        x.assign(tf.where(freeze_mask[:, None], target, x))
+        return tf.reduce_all(conv | dead)
 
-        grad_norm = tf.norm(grad, axis=-1).numpy()
-        newly_converged = (~converged_mask) & (grad_norm < grad_tol)
-        steps_to_converge[newly_converged] = step
-        converged_mask |= newly_converged
-
-        if step % trajectory_stride == 0:
+    # Early exit is only an optimization when frozen rows cannot change; in
+    # legacy (non-freezing) mode x_final depends on the exact stop step.
+    check_every = 25 if freeze_on_converge else 1
+    for step in range(1, max_steps + 1):
+        all_done = train_step()
+        if n_keep and step % trajectory_stride == 0:
             x_np = x.numpy()
             for i in range(n_keep):
                 traj_logs[i].append(x_np[i].copy())
-
-        if converged_mask.all():
+        if step % check_every == 0 and bool(all_done.numpy()):
             break
 
+    converged_mask = conv.numpy()
+    dead_mask = dead.numpy()
+    steps_to_converge = steps_v.numpy()
+    gradient_evaluations = np.where(converged_mask, steps_to_converge,
+                                    np.where(dead_mask, dead_step_v.numpy(), max_steps))
+    x_conv = xc_v.numpy()
+    gn_conv = gnc_v.numpy()
+    grad_norm = gn_last.numpy()
     x_final = x.numpy()
+    x_conv[~converged_mask] = x_final[~converged_mask]
     final_loss = surface.loss_np(x_final)
     final_grad_norm = grad_norm  # from last iteration
 
@@ -130,6 +193,10 @@ def run_sweep(
                 "lr": lr,
                 "x0": x0[i],
                 "x_final": x_final[i],
+                "x_conv": x_conv[i],
+                "grad_norm_conv": float(gn_conv[i]),
+                "nonfinite": bool(dead_mask[i]),
+                "n_grad": int(gradient_evaluations[i]),
                 "loss_final": float(final_loss[i]),
                 "grad_norm_final": float(final_grad_norm[i]),
                 "converged": bool(converged_mask[i]),

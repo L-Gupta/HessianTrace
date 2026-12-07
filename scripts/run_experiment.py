@@ -10,6 +10,7 @@ import argparse
 import pickle
 from pathlib import Path
 
+from hessiantrace import stats
 from hessiantrace.pipeline import run_experiment
 
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
@@ -39,6 +40,12 @@ def main() -> None:
     RESULTS_DIR.mkdir(exist_ok=True)
     result.classified.to_csv(RESULTS_DIR / "classified_runs.csv", index=False)
     result.summary.to_csv(RESULTS_DIR / "summary.csv", index=False)
+    # Paired comparison (shared initializations), Holm-adjusted over pairs.
+    import pandas as pd
+    paired = pd.concat(
+        [stats.paired_rate_comparison_sweep(result.classified, s) for s in result.classified["surface"].unique()]
+    )
+    paired.to_csv(RESULTS_DIR / "paired_rate_comparison.csv", index=False)
     with open(RESULTS_DIR / "trajectories.pkl", "wb") as f:
         pickle.dump(result.trajectories, f)
 
