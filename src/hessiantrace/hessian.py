@@ -18,6 +18,7 @@ CLASS_MAX = "local_max"
 CLASS_SADDLE = "saddle"
 CLASS_DEGENERATE = "degenerate"
 CLASS_NOT_CONVERGED = "not_converged"
+CLASS_NONFINITE = "nonfinite"
 
 
 def compute_gradient_and_hessian(surface: Surface, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -48,6 +49,8 @@ def newton_step_length(grad: np.ndarray, hessian: np.ndarray, eig_floor: float =
     stationary) rather than being silently dropped as a pseudo-inverse
     would.
     """
+    if not (np.all(np.isfinite(grad)) and np.all(np.isfinite(hessian))):
+        return float("inf")  # never "stationary"
     h_sym = (hessian + hessian.T) / 2.0
     eigvals, eigvecs = np.linalg.eigh(h_sym)
     coeffs = (eigvecs.T @ grad) / np.maximum(np.abs(eigvals), eig_floor)
@@ -60,6 +63,14 @@ def classify_point(hessian: np.ndarray, tol: float = 1e-4) -> dict:
     Symmetrizes first to cancel float round-off (the true Hessian of a
     smooth scalar function is symmetric by Clairaut's theorem).
     """
+    if not np.all(np.isfinite(hessian)):
+        # eigh on NaN/Inf returns garbage or raises LinAlgError; report it.
+        return {
+            "classification": CLASS_NONFINITE,
+            "eigenvalues": np.full(len(hessian), np.nan),
+            "min_eig": float("nan"),
+            "max_eig": float("nan"),
+        }
     h_sym = (hessian + hessian.T) / 2.0
     eigvals = np.linalg.eigh(h_sym)[0]
     n_pos = int(np.sum(eigvals > tol))
@@ -81,6 +92,30 @@ def classify_point(hessian: np.ndarray, tol: float = 1e-4) -> dict:
         "min_eig": float(eigvals.min()),
         "max_eig": float(eigvals.max()),
     }
+
+
+def sosp_certificate(
+    grad: np.ndarray, hessian: np.ndarray, eps_g: float = 1e-3, eps_h: float = 1e-2
+) -> dict:
+    """Approximate second-order stationarity in the sense of Jin et al.
+    (2017): ``||g|| <= eps_g`` and ``lambda_min(H) >= -eps_h``.
+
+    This is a *numerical* certificate of an (eps_g, eps_h)-SOSP, not a proof
+    of a local minimum: a point with lambda_min in [-eps_h, eps_h] may be a
+    degenerate saddle or a flat direction, and no finite-precision test can
+    distinguish those. ``strict_min`` additionally requires
+    ``lambda_min > eps_h`` -- a positive-curvature diagnostic at the evaluated point. The
+    second-derivative sufficient condition also requires a zero gradient.
+    """
+    grad = np.asarray(grad, dtype=float)
+    if not (np.all(np.isfinite(grad)) and np.all(np.isfinite(hessian))):
+        return {"finite": False, "fosp": False, "sosp": False, "strict_min": False,
+                "grad_norm": float("nan"), "lam_min": float("nan")}
+    gn = float(np.linalg.norm(grad))
+    lam = float(np.linalg.eigvalsh((hessian + hessian.T) / 2.0)[0])
+    fosp = gn <= eps_g
+    return {"finite": True, "fosp": fosp, "sosp": fosp and lam >= -eps_h,
+            "strict_min": fosp and lam > eps_h, "grad_norm": gn, "lam_min": lam}
 
 
 def classify_dataframe(
@@ -111,7 +146,8 @@ def classify_dataframe(
     """
     out = runs.copy()
     classifications, min_eigs, max_eigs, newton_steps = [], [], [], []
-    for surface_key, x_final in zip(out["surface"], out["x_final"]):
+    point_col = "x_conv" if "x_conv" in out.columns else "x_final"
+    for surface_key, x_final in zip(out["surface"], out[point_col]):
         g, h = compute_gradient_and_hessian(surfaces[surface_key], x_final)
         step = newton_step_length(g, h, eig_floor=tol)
         newton_steps.append(step)

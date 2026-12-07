@@ -145,6 +145,57 @@ def rastrigin(dim: int = 2, a: float = 10.0) -> Surface:
     )
 
 
+def ill_conditioned_saddle(
+    dim: int = 10, kappa: float = 100.0, gamma: float = 0.1, q: float = 1.0, seed: int = 0
+) -> Surface:
+    """Rotated, ill-conditioned quadratic with ONE weak negative-curvature
+    direction, made bounded below by a quartic:
+
+        f(x) = 0.5 x^T A x + (q/4) ||x||^4,   A = Q diag(-gamma, a_2..a_d) Q^T
+
+    with a_2..a_d log-spaced in [1, kappa] and Q a seeded random rotation
+    (so the escape direction is not axis-aligned). Analytic structure:
+
+      * origin: strict saddle, Hessian A, lambda_min = -gamma.
+      * x = +-sqrt(gamma/q) u1 (u1 = first column of Q): the only minima,
+        Hessian A + q||x||^2 I + 2q x x^T with eigenvalue 2*gamma along u1
+        and a_i + gamma elsewhere.
+
+    Plain GD leaves the saddle at rate ~ gamma per step, so small gamma
+    makes the saddle sticky -- the regime where negative-curvature steps
+    should pay off. Inits are drawn in a small box around the origin.
+    """
+    if dim < 2:
+        raise ValueError("ill_conditioned_saddle requires dim >= 2")
+    rng = np.random.default_rng(seed)
+    q_mat, _ = np.linalg.qr(rng.standard_normal((dim, dim)))
+    eigs = np.concatenate([[-gamma], np.logspace(0, np.log10(kappa), dim - 1)])
+    a_mat = np.einsum("ik,k,jk->ij", q_mat, eigs, q_mat)
+    a_mat = (a_mat + a_mat.T) / 2.0
+    a_tf = tf.constant(a_mat, dtype=tf.float64)
+
+    def loss_fn(x: tf.Tensor) -> tf.Tensor:
+        x = tf.cast(x, tf.float64)
+        quad = 0.5 * tf.reduce_sum((x @ a_tf) * x, axis=-1)
+        return quad + 0.25 * q * tf.square(tf.reduce_sum(tf.square(x), axis=-1))
+
+    u1 = q_mat[:, 0]
+    r = np.sqrt(gamma / q)
+    surf = Surface(
+        name=f"IllCondSaddle-{dim}D",
+        dim=dim,
+        bounds=(-0.5, 0.5),
+        loss_fn=loss_fn,
+        known_minima=np.stack([r * u1, -r * u1]),
+        description=(
+            f"Rotated quadratic, kappa={kappa}, one negative eigenvalue "
+            f"-{gamma}, plus quartic. Strict saddle at the origin."
+        ),
+    )
+    surf.hessian_matrix = a_mat  # for analytic-Hessian tests
+    return surf
+
+
 def default_surfaces(dim: int = 2) -> dict[str, Surface]:
     return {
         "rosenbrock": rosenbrock(dim=dim),
